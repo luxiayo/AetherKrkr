@@ -28,6 +28,7 @@ public:
 
     void SetDripData(const std::vector<uint8_t>& dripData);
     bool InitializeDripVM(const ttstr& json_path);
+    bool InitializeDripVMFromJson(const std::string& json_str);
     void RegisterChunkState(const uint8_t* chunk_data, uint32_t chunk_size);
     bool DecryptChunk(uint32_t file_hash, uint8_t* buffer, size_t size, uint64_t offset);
     void ClearState();

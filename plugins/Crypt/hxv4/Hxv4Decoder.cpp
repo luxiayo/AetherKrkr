@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include "UtilStreams.h"
+#include "Hxv4BuiltinKeys.h"
 
 namespace AetherKiri {
 namespace Hxv4 {
@@ -79,17 +80,17 @@ void Hxv4Session::ClearState() {
     m_prefixToPath.clear();
 }
 
-bool Hxv4Session::InitializeDripVM(const ttstr& json_path) {
+bool Hxv4Session::InitializeDripVMFromJson(const std::string& json_str) {
     std::lock_guard<std::mutex> lock(m_stateMutex);
-    iTJSTextReadStream* stream = TJSCreateTextStreamForRead(json_path, ttstr(L"UTF-8"));
-    if (!stream) {
-        TVPAddImportantLog(TJS_W("Hxv4DecoderPlugin Error: Failed to open drip_program.json stream!"));
-        return false;
-    }
-    ttstr json_str; stream->Read(json_str, 0); stream->Destruct();
-    
     try {
-        auto j = nlohmann::json::parse(json_str.AsStdString());
+        auto j = nlohmann::json::parse(json_str);
+        m_key.clear();
+        m_nonce0.clear();
+        m_nonce1.clear();
+        m_holderWords.clear();
+        m_contextU32.clear();
+        m_dripLanes.clear();
+        m_dripLanesPtrs.clear();
         m_key = HexToBytes(j["hxv4_key"].get<std::string>());
         m_nonce0 = HexToBytes(j["hxv4_nonce0"].get<std::string>());
         m_nonce1 = HexToBytes(j["hxv4_nonce1"].get<std::string>());
@@ -119,6 +120,16 @@ bool Hxv4Session::InitializeDripVM(const ttstr& json_path) {
         TVPAddImportantLog(ttstr(TJS_W("Hxv4DecoderPlugin JSON Error: ")) + ttstr(e.what()));
         return false; 
     }
+}
+
+bool Hxv4Session::InitializeDripVM(const ttstr& json_path) {
+    iTJSTextReadStream* stream = TJSCreateTextStreamForRead(json_path, ttstr(L"UTF-8"));
+    if (!stream) {
+        TVPAddImportantLog(TJS_W("Hxv4DecoderPlugin Error: Failed to open drip_program.json stream!"));
+        return false;
+    }
+    ttstr json_str; stream->Read(json_str, 0); stream->Destruct();
+    return InitializeDripVMFromJson(json_str.AsStdString());
 }
 
 void Hxv4Session::SetDripData(const std::vector<uint8_t>& dripData) {}
@@ -215,30 +226,14 @@ void Hxv4DecoderPlugin::UnknownChunkCallback(tTVPXP3Archive *archive, tTJSBinary
 }
 
 /**
- * TryLazyLoadDripVM
- * Called “lazily” just before file decryption.
- * Initializes the virtual machine (DripVM) from JSON, then decrypts the
- * XChaCha20 payload stored in RAM, and maps the structure of the encrypted files
- * using a prefix hash obfuscated by the developer.
+ * ApplyChunksWithCurrentKeys
+ * Decrypts every captured Hxv4 payload with the currently loaded key material,
+ * inflates the protected-file table and fills m_fileStates / m_prefixToPath.
+ * Returns true if at least one payload passed the AEAD tag and parsed.
  */
-static void TryLazyLoadDripVM(Hxv4Session* session) {
-    if (!session->m_dripDataLoaded) {
-        if (s_lazyLoadAttempted) return;
-        s_lazyLoadAttempted = true;
-        ttstr jsonPath = TVPGetAppPath() + TJS_W("keys.json");
-        if (!TVPIsExistentStorageNoSearch(jsonPath)) return;
-        if (!session->InitializeDripVM(jsonPath)) return;
-        //TVPAddImportantLog(TJS_W("(info) Hxv4DecoderPlugin: Lazy Loaded drip_program.json"));
-    }
-
-    std::vector<RawChunkData> local_chunks;
-    {
-        std::lock_guard<std::mutex> lock(s_rawChunksMutex);
-        if (s_rawChunks.empty()) return;
-        local_chunks.swap(s_rawChunks);
-    }
-
-    for (const auto& chunk : local_chunks) {
+static bool ApplyChunksWithCurrentKeys(Hxv4Session* session, const std::vector<RawChunkData>& chunks) {
+    bool applied = false;
+    for (const auto& chunk : chunks) {
         if (sodium_init() < 0) continue;
         uint32_t dec_size = chunk.payload.size() - 16;
         std::vector<uint8_t> dec_payload(dec_size);
@@ -285,10 +280,77 @@ static void TryLazyLoadDripVM(Hxv4Session* session) {
                                 }
                             }
                         }
+                        applied = true;
                     }
                 }
             }
         }
+    }
+    return applied;
+}
+
+/**
+ * TryLazyLoadDripVM
+ * Called “lazily” just before file decryption.
+ * Loads key material from keys.json next to data.xp3, or falls back to the
+ * built-in key sets when that file is absent; then decrypts the XChaCha20
+ * payloads captured in RAM and maps the encrypted files using the prefix hash
+ * obfuscated by the developer.
+ */
+static void TryLazyLoadDripVM(Hxv4Session* session) {
+    std::vector<RawChunkData> local_chunks;
+    {
+        std::lock_guard<std::mutex> lock(s_rawChunksMutex);
+        if (!session->m_dripDataLoaded && s_lazyLoadAttempted) return;
+        if (!session->m_dripDataLoaded && s_rawChunks.empty()) return; // wait until an Hxv4 chunk has been seen
+        local_chunks.swap(s_rawChunks);
+    }
+
+    if (session->m_dripDataLoaded) {
+        if (!local_chunks.empty()) ApplyChunksWithCurrentKeys(session, local_chunks);
+        return;
+    }
+
+    s_lazyLoadAttempted = true;
+    bool ok = false;
+
+    // 1) Keys supplied by the user: keys.json placed next to data.xp3.
+    ttstr jsonPath = TVPGetAppPath() + TJS_W("keys.json");
+    if (TVPIsExistentStorageNoSearch(jsonPath)) {
+        if (session->InitializeDripVM(jsonPath)) {
+            ok = ApplyChunksWithCurrentKeys(session, local_chunks);
+            if (!ok) {
+                TVPAddImportantLog(TJS_W("(hxv4) keys.json was loaded but could not decrypt this archive; trying built-in key sets."));
+                session->ClearState();
+            }
+        }
+    } else {
+        TVPAddImportantLog(TJS_W("(hxv4) keys.json not found at ") + jsonPath);
+    }
+
+    // 2) Built-in key sets. Each candidate is verified against the archive by
+    //    its XChaCha20-Poly1305 tag, so a wrong set can never be accepted.
+    if (!ok) {
+        for (const BuiltinKeySet& set : kBuiltinKeySets) {
+            session->ClearState();
+            if (!session->InitializeDripVMFromJson(set.json)) continue;
+            if (ApplyChunksWithCurrentKeys(session, local_chunks)) {
+                ok = true;
+                TVPAddImportantLog(ttstr(TJS_W("(hxv4) built-in key set applied: ")) + ttstr(set.id));
+                break;
+            }
+        }
+    }
+
+    if (!ok) {
+        session->ClearState();
+        TVPAddImportantLog(TJS_W("Hxv4DecoderPlugin: archive is Hxv4-encrypted but no usable keys were found. Place a matching keys.json next to data.xp3."));
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(session->m_stateMutex);
+        session->m_dripDataLoaded = true;
     }
 }
 
